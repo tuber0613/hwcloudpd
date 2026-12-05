@@ -51,6 +51,10 @@ RECYCLE_ALBUM_ID = "default-album-3"
 PART_DIR_NAME = ".hwcloudpd-tmp"
 STALE_PART_MAX_AGE_SEC = 7 * 86400
 MAX_CLOUD_DELETE_RETRIES = 5
+META_ALBUM_STATS_SNAPSHOT = "album_stats_snapshot"
+META_DEEP_SCANNED_COUNTS = "deep_scanned_album_counts"
+DEEP_SCAN_NOOP_COOLDOWN_SEC = 24 * 3600
+_UNSET = object()
 
 
 def _matches_any_pattern(album: AlbumInfo, patterns: list[str]) -> bool:
@@ -104,6 +108,9 @@ class _RunContext:
     path_lock: threading.Lock = field(default_factory=threading.Lock)
     preprocessed: bool = False
     pool: ThreadPoolExecutor | None = None
+    early_stopped_albums: set[str] = field(default_factory=set)
+    cloud_latest_create_time_ms: int = 0
+    dry_found_by_album: dict[str, int] = field(default_factory=dict)
 
 
 class SyncEngine:
@@ -193,7 +200,107 @@ class SyncEngine:
         ]
         return selected, excluded_ids, name_by_id
 
-    def _build_sources(self, target_albums: list[AlbumInfo]) -> list[_Source]:
+    def _has_item_filters(self) -> bool:
+        c = self.config
+        return bool(
+            c.skip_photos
+            or c.skip_videos
+            or c.skip_live_photos
+            or c.only_favorites
+            or c.created_after_ms is not None
+            or c.created_before_ms is not None
+            or c.min_size is not None
+            or c.max_size is not None
+        )
+
+    def _is_full_library_scope(self) -> bool:
+        c = self.config
+        return (
+            not c.albums
+            and not c.exclude_albums
+            and c.recent is None
+            and not self._has_item_filters()
+        )
+
+    def _load_album_stats_snapshot(self) -> dict[str, int]:
+        raw = self.store.get_meta(META_ALBUM_STATS_SNAPSHOT)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in data.items():
+            try:
+                out[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def _save_album_stats_snapshot(
+        self,
+        all_albums: list[AlbumInfo],
+        existing_snapshot: dict[str, int],
+    ) -> None:
+        merged = dict(existing_snapshot)
+        updated = False
+        for a in all_albums:
+            if a.is_recycle or a.is_virtual or not a.stats_loaded:
+                continue
+            merged[a.album_id] = a.img_num + a.video_num
+            updated = True
+        if updated:
+            self.store.set_meta(
+                META_ALBUM_STATS_SNAPSHOT,
+                json.dumps(merged, ensure_ascii=False, sort_keys=True),
+            )
+
+    def _load_deep_scanned_counts(self) -> dict[str, dict[str, int]]:
+        raw = self.store.get_meta(META_DEEP_SCANNED_COUNTS)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for k, v in data.items():
+            if isinstance(v, dict) and "count" in v and "ts" in v:
+                try:
+                    out[str(k)] = {"count": int(v["count"]), "ts": int(v["ts"])}
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    def _save_deep_scanned_counts(self, counts: dict[str, dict[str, int]]) -> None:
+        self.store.set_meta(
+            META_DEEP_SCANNED_COUNTS,
+            json.dumps(counts, ensure_ascii=False, sort_keys=True),
+        )
+
+    @staticmethod
+    def _album_to_source(album: AlbumInfo) -> _Source:
+        return _Source(
+            album_id=album.album_id,
+            album_name=album.name,
+            album_version=album.album_version,
+            owner_id=album.owner_id,
+            is_shared=album.is_shared,
+        )
+
+    def _build_sources(
+        self,
+        target_albums: list[AlbumInfo],
+        *,
+        force_full_scan: bool = False,
+        local_covers_by_album: dict[str, int] | None = None,
+        prev_stats_snapshot: dict[str, int] | None = None,
+    ) -> list[_Source]:
         timeline = _Source(album_id=None, album_name="")
         if self.config.recent is not None and not any(a.is_virtual for a in target_albums):
             # --recent N means the N most recent items overall, so walk the global timeline
@@ -201,16 +308,39 @@ class SyncEngine:
             if self.config.albums:
                 timeline.allowed_album_ids = {a.album_id for a in target_albums}
             return [timeline]
-        sources = [
-            _Source(
-                album_id=a.album_id,
-                album_name=a.name,
-                album_version=a.album_version,
-                owner_id=a.owner_id,
-                is_shared=a.is_shared,
-            )
-            for a in target_albums
-        ]
+
+        # Fast incremental path (default all-album mode with --until-found):
+        # Scan TIMELINE first (1 page when idle) plus shared albums, albums lacking reliable
+        # server counts, and albums whose cloud count increased vs. the last snapshot or exceeds
+        # local backed-up covers. Avoids polling ~190 unchanged albums every cycle.
+        use_fast_incremental = (
+            not force_full_scan
+            and self.config.until_found is not None
+            and not self.config.albums
+            and self.config.recent is None
+            and local_covers_by_album is not None
+            and prev_stats_snapshot is not None
+        )
+        if use_fast_incremental:
+            assert local_covers_by_album is not None
+            assert prev_stats_snapshot is not None
+            has_filters = self._has_item_filters()
+            sources: list[_Source] = [timeline]
+            for a in target_albums:
+                cloud_cnt = a.img_num + a.video_num
+                prev_cnt = prev_stats_snapshot.get(a.album_id)
+                local_cnt = local_covers_by_album.get(a.album_id, 0)
+                if (
+                    a.is_shared
+                    or not a.stats_loaded
+                    or (prev_cnt is not None and cloud_cnt > prev_cnt)
+                    or (not has_filters and cloud_cnt > local_cnt)
+                    or (has_filters and prev_cnt is None and cloud_cnt > 0)
+                ):
+                    sources.append(self._album_to_source(a))
+            return sources
+
+        sources = [self._album_to_source(a) for a in target_albums]
         if not self.config.albums:
             # In default all-album mode, also sweep the global timeline so items not assigned to
             # any queryAlbumInfo album are never missed.
@@ -330,9 +460,20 @@ class SyncEngine:
 
     # ------------------------------------------------------------------ scanning
 
-    def _scan_source(self, source: _Source, ctx: _RunContext) -> None:
+    def _scan_source(
+        self,
+        source: _Source,
+        ctx: _RunContext,
+        *,
+        until_found_override: Any = _UNSET,
+    ) -> bool:
+        """Scan one album or the global timeline. Return True if stopped early by until_found."""
         consecutive_found = 0
+        early_stopped = False
         report = ctx.report
+        eff_until_found = (
+            ctx.effective_until_found if until_found_override is _UNSET else until_found_override
+        )
 
         for page in self.client.iter_simple_files(
             source.album_id,
@@ -353,6 +494,8 @@ class SyncEngine:
                     and raw_stub.album_id not in source.allowed_album_ids
                 ):
                     continue
+                if raw_stub.create_time_ms > ctx.cloud_latest_create_time_ms:
+                    ctx.cloud_latest_create_time_ms = raw_stub.create_time_ms
                 if raw_stub.unique_id in ctx.seen_uids:
                     continue
                 if raw_stub.album_id in ctx.name_by_id:
@@ -391,14 +534,17 @@ class SyncEngine:
                         report.skipped_existing += 1
                         consecutive_found += 1
                         if (
-                            ctx.effective_until_found is not None
-                            and consecutive_found >= ctx.effective_until_found
+                            eff_until_found is not None
+                            and consecutive_found >= eff_until_found
                         ):
                             logger.debug(
                                 "Early-stop triggered for album=%s after %d existing items",
                                 source.album_id or "timeline",
                                 consecutive_found,
                             )
+                            early_stopped = True
+                            if source.album_id:
+                                ctx.early_stopped_albums.add(source.album_id)
                             stop_source = True
                             break
                         continue
@@ -416,6 +562,7 @@ class SyncEngine:
                     break
             if stop_source:
                 break
+        return early_stopped
 
     def _on_existing(self, stub: MediaStub, rec: dict[str, Any], ctx: _RunContext) -> None:
         state = rec.get("cloud_state") or CLOUD_PRESENT
@@ -642,6 +789,10 @@ class SyncEngine:
             ctx.reserved.add(decision.path)
             if decision.adopt:
                 ctx.report.adopted += 1
+                if item.unique_id not in ctx.replace_uids:
+                    ctx.dry_found_by_album[item.album_id] = (
+                        ctx.dry_found_by_album.get(item.album_id, 0) + 1
+                    )
                 logger.info("[DRY-RUN] Would adopt existing identical file %s", decision.path)
                 continue
             if self.config.only_print_filenames:
@@ -652,6 +803,9 @@ class SyncEngine:
                 ctx.report.redownloaded_changed += 1
             else:
                 ctx.report.downloaded += 1
+                ctx.dry_found_by_album[item.album_id] = (
+                    ctx.dry_found_by_album.get(item.album_id, 0) + 1
+                )
 
     # ------------------------------------------------------------------ single item
 
@@ -1193,24 +1347,126 @@ class SyncEngine:
 
     # ------------------------------------------------------------------ main
 
-    def run_once(self, *, force_full_scan: bool = False) -> SyncReport:
+    def _fetch_cloud_total(self) -> int | None:
+        try:
+            stats = self.client.get_gallery_stats()
+        except AuthExpiredError:
+            raise
+        except HwCloudError as exc:
+            logger.debug("galleryStatInfo reconciliation skipped: %s", exc)
+            return None
+        by_parts = int(stats.get("photoNum") or 0) + int(stats.get("videoNum") or 0)
+        total_num = int(stats.get("totalNum") or 0)
+        return by_parts if by_parts > 0 else total_num
+
+    def _run_targeted_album_deep_scans(
+        self,
+        target_albums: list[AlbumInfo],
+        ctx: _RunContext,
+    ) -> None:
+        """Disable until_found for single albums whose cloud count still exceeds local covers.
+
+        Catches backdated / late-uploaded photos without running a full library scan.
+        """
+        local_covers_after = self.store.count_active_covers_by_album(
+            size_variant=self.config.photo_size
+        )
+        failures_by_album = self.store.failure_counts_by_album()
+        deep_scanned = self._load_deep_scanned_counts()
+        now_sec = int(time.time())
+        deep_scanned_dirty = False
+
+        for album in target_albums:
+            if album.is_recycle or album.is_virtual or not album.stats_loaded:
+                continue
+            if album.album_id not in ctx.early_stopped_albums:
+                continue
+            cloud_cnt = album.img_num + album.video_num
+            local_cnt = local_covers_after.get(album.album_id, 0) + ctx.dry_found_by_album.get(
+                album.album_id, 0
+            )
+            unresolved_failures = failures_by_album.get(album.album_id, 0)
+            if cloud_cnt <= local_cnt + unresolved_failures:
+                if album.album_id in deep_scanned:
+                    deep_scanned.pop(album.album_id, None)
+                    deep_scanned_dirty = True
+                continue
+
+            prev_ds = deep_scanned.get(album.album_id)
+            if (
+                prev_ds is not None
+                and prev_ds.get("count") == cloud_cnt
+                and (now_sec - int(prev_ds.get("ts") or 0)) < DEEP_SCAN_NOOP_COOLDOWN_SEC
+            ):
+                logger.debug(
+                    "Skipping repeated deep scan for album=%s (cloud=%d already deep-scanned recently)",
+                    album.album_id,
+                    cloud_cnt,
+                )
+                continue
+
+            logger.info(
+                "Album %s (%s) cloud count %d exceeds local covers %d (+%d pending failures) "
+                "after incremental scan; running targeted deep scan",
+                album.name,
+                album.album_id,
+                cloud_cnt,
+                local_cnt,
+                unresolved_failures,
+            )
+            ctx.report.stat_drift_albums.append(album.album_id)
+            before_found = ctx.report.downloaded + ctx.report.adopted
+            self._scan_source(
+                self._album_to_source(album),
+                ctx,
+                until_found_override=None,
+            )
+            self._flush_pending(ctx)
+            after_found = ctx.report.downloaded + ctx.report.adopted
+            if not ctx.is_dry:
+                updated_local = self.store.count_active_covers_by_album(
+                    size_variant=self.config.photo_size
+                ).get(album.album_id, 0)
+                updated_failures = self.store.failure_counts_by_album().get(album.album_id, 0)
+                if cloud_cnt <= updated_local + updated_failures:
+                    if album.album_id in deep_scanned:
+                        deep_scanned.pop(album.album_id, None)
+                        deep_scanned_dirty = True
+                elif after_found == before_found:
+                    deep_scanned[album.album_id] = {"count": cloud_cnt, "ts": now_sec}
+                    deep_scanned_dirty = True
+
+        if deep_scanned_dirty and not ctx.is_dry:
+            self._save_deep_scanned_counts(deep_scanned)
+
+    def run_once(self, *, force_full_scan: bool = False, trigger: str = "oneshot") -> SyncReport:
         """Execute a complete synchronization pass and return a SyncReport."""
         is_dry = self.config.dry_run or self.config.only_print_filenames
         if is_dry:
-            return self._run_once_locked(force_full_scan=force_full_scan, is_dry=True)
+            return self._run_once_locked(
+                force_full_scan=force_full_scan, is_dry=True, trigger=trigger
+            )
 
         lock_path = self.config.config_dir / "sync.lock"
         try:
             with exclusive_file_lock(lock_path, timeout_sec=self._sync_lock_timeout):
-                return self._run_once_locked(force_full_scan=force_full_scan, is_dry=False)
+                return self._run_once_locked(
+                    force_full_scan=force_full_scan, is_dry=False, trigger=trigger
+                )
         except LockTimeoutError as exc:
             raise HwCloudError(
                 f"另一个 hwcloudpd 同步进程正在运行（无法获取 {lock_path}），请等待其完成后重试"
             ) from exc
 
-    def _run_once_locked(self, *, force_full_scan: bool, is_dry: bool) -> SyncReport:
+    def _run_once_locked(
+        self,
+        *,
+        force_full_scan: bool,
+        is_dry: bool,
+        trigger: str = "oneshot",
+    ) -> SyncReport:
         started = time.monotonic()
-        report = SyncReport(full_scan=force_full_scan)
+        report = SyncReport(full_scan=force_full_scan, trigger=trigger)
         self._abort.clear()
 
         self.config.directory.mkdir(parents=True, exist_ok=True)
@@ -1218,9 +1474,18 @@ class SyncEngine:
             self._cleanup_stale_parts()
 
         ctx: _RunContext | None = None
+        use_stats = self.config.recent is None
+        cloud_total: int | None = None
         try:
-            all_albums = self.client.list_albums(include_stats=False)
+            all_albums = self.client.list_albums(include_stats=use_stats)
+            if use_stats:
+                cloud_total = self._fetch_cloud_total()
             target_albums, excluded_ids, name_by_id = self._select_albums(all_albums)
+            local_covers_before = self.store.count_active_covers_by_album(
+                size_variant=self.config.photo_size
+            )
+            prev_snapshot = self._load_album_stats_snapshot()
+
             ctx = _RunContext(
                 report=report,
                 is_dry=is_dry,
@@ -1252,12 +1517,28 @@ class SyncEngine:
                     recycled, ctx, defer_missing_to_full_scan=detect_missing
                 )
 
-            for source in self._build_sources(target_albums):
+            sources = self._build_sources(
+                target_albums,
+                force_full_scan=force_full_scan,
+                local_covers_by_album=local_covers_before,
+                prev_stats_snapshot=prev_snapshot,
+            )
+            for source in sources:
                 if ctx.recent_remaining is not None and ctx.recent_remaining <= 0:
                     break
                 self._scan_source(source, ctx)
             self._enqueue_due_failures(ctx, target_albums)
             self._flush_pending(ctx)
+
+            if (
+                not force_full_scan
+                and self.config.until_found is not None
+                and self.config.recent is None
+                and not self._has_item_filters()
+                and ctx.early_stopped_albums
+            ):
+                self._run_targeted_album_deep_scans(target_albums, ctx)
+
             self._flush_verify(ctx)
 
             if self.config.auto_delete and recycled is not None:
@@ -1268,11 +1549,60 @@ class SyncEngine:
 
             if self.config.move_mode:
                 self._run_cloud_cleanup(ctx, target_albums)
+
+            if use_stats and not is_dry:
+                self._save_album_stats_snapshot(all_albums, prev_snapshot)
         except SyncCancelledError:
             report.cancelled = True
             logger.warning("Sync cancelled; progress so far is saved and will resume next run.")
         finally:
             if ctx is not None and ctx.pool is not None:
                 ctx.pool.shutdown(wait=True, cancel_futures=True)
+            local_covers_final = sum(
+                self.store.count_active_covers_by_album(size_variant=self.config.photo_size).values()
+            )
+            local_latest_ms = self.store.latest_create_time_ms(size_variant=self.config.photo_size)
+            adjusted_cloud_total = (
+                max(0, cloud_total - report.deleted_cloud) if cloud_total is not None else None
+            )
+            report.cloud_total = adjusted_cloud_total
+            report.local_covers = local_covers_final
+            report.delta = (
+                (adjusted_cloud_total - local_covers_final)
+                if adjusted_cloud_total is not None
+                else None
+            )
+            report.cloud_latest_create_time_ms = (
+                ctx.cloud_latest_create_time_ms if ctx is not None else 0
+            )
+            report.local_latest_create_time_ms = local_latest_ms
+            if not is_dry and not report.cancelled:
+                if (
+                    self._is_full_library_scope()
+                    and report.cloud_total is not None
+                    and report.delta is not None
+                    and report.delta > 0
+                    and report.downloaded == 0
+                ):
+                    logger.warning(
+                        "Cloud/local cover count mismatch: cloud_total=%d > local_covers=%d "
+                        "(delta=%d) with downloaded=0",
+                        report.cloud_total,
+                        report.local_covers,
+                        report.delta,
+                    )
+                if (
+                    not self._has_item_filters()
+                    and self.config.recent is None
+                    and report.cloud_latest_create_time_ms > 0
+                    and report.cloud_latest_create_time_ms > report.local_latest_create_time_ms
+                    and report.downloaded == 0
+                ):
+                    logger.warning(
+                        "Cloud latest media create_time_ms=%d is newer than local latest=%d "
+                        "with downloaded=0",
+                        report.cloud_latest_create_time_ms,
+                        report.local_latest_create_time_ms,
+                    )
             report.duration_sec = time.monotonic() - started
         return report

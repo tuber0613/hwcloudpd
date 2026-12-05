@@ -432,6 +432,77 @@ class StateStore:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM synced_media").fetchone()[0])
 
+    def count_active_covers_by_album(self, *, size_variant: str | None = None) -> dict[str, int]:
+        """Return active backed-up cover counts per album, excluding non-cover burst frames.
+
+        Matches Huawei Cloud's `/album/galleryStatInfo` & `/album/galleryAlbumStatInfo` counting
+        semantics where each burst stack counts as 1 cover item rather than N individual frames.
+        """
+        clauses = ["status = ?", "cloud_state NOT IN (?, ?)"]
+        params: list[Any] = [STATUS_DOWNLOADED, CLOUD_DELETED, CLOUD_MISSING]
+        if size_variant is not None:
+            clauses.append("size_variant = ?")
+            params.append(size_variant)
+        where = " AND ".join(clauses)
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT album_id, COUNT(*) AS cnt FROM synced_media WHERE {where} GROUP BY album_id",
+                params,
+            ).fetchall()
+            counts = {str(r["album_id"]): int(r["cnt"]) for r in rows}
+
+            burst_rows = self._conn.execute(
+                "SELECT cover_uid, members_json FROM burst_cache"
+            ).fetchall()
+            non_cover_uids: set[str] = set()
+            for br in burst_rows:
+                cover_uid = str(br["cover_uid"] or "")
+                try:
+                    members = json.loads(br["members_json"] or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(members, list):
+                    continue
+                for member in members:
+                    if not isinstance(member, dict):
+                        continue
+                    uid = str(member.get("unique_id") or "").strip()
+                    if uid and uid != cover_uid:
+                        non_cover_uids.add(uid)
+
+            if non_cover_uids:
+                uid_list = list(non_cover_uids)
+                for i in range(0, len(uid_list), 500):
+                    batch = uid_list[i : i + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    sub_rows = self._conn.execute(
+                        f"SELECT album_id, COUNT(*) AS cnt FROM synced_media "
+                        f"WHERE {where} AND unique_id IN ({placeholders}) GROUP BY album_id",
+                        params + batch,
+                    ).fetchall()
+                    for sr in sub_rows:
+                        aid = str(sr["album_id"])
+                        if aid in counts:
+                            counts[aid] = max(0, counts[aid] - int(sr["cnt"]))
+
+            return counts
+
+    def latest_create_time_ms(self, *, size_variant: str | None = None) -> int:
+        """Return max `create_time_ms` across active cloud-present backed-up records (0 if empty)."""
+        clauses = ["status = ?", "cloud_state NOT IN (?, ?)"]
+        params: list[Any] = [STATUS_DOWNLOADED, CLOUD_DELETED, CLOUD_MISSING]
+        if size_variant is not None:
+            clauses.append("size_variant = ?")
+            params.append(size_variant)
+        where = " AND ".join(clauses)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COALESCE(MAX(create_time_ms), 0) FROM synced_media WHERE {where}",
+                params,
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
+
     # ------------------------------------------------------------------ failures
 
     def record_failure(
@@ -498,6 +569,25 @@ class StateStore:
     def failure_count(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM download_failures").fetchone()[0])
+
+    def failure_counts_by_album(self) -> dict[str, int]:
+        """Return pending download failure counts grouped by album_id from stored stub metadata."""
+        with self._lock:
+            rows = self._conn.execute("SELECT stub_json FROM download_failures").fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            raw = str(r["stub_json"] or "").strip()
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                aid = str(data.get("album_id") or "").strip()
+                if aid:
+                    counts[aid] = counts.get(aid, 0) + 1
+        return counts
 
     # ------------------------------------------------------------------ bursts
 

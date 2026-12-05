@@ -82,6 +82,7 @@ DEFAULT_COOLDOWNS_SEC: dict[str, float] = {
     "auth_expired": 12 * 3600.0,
     "sync_error": 6 * 3600.0,
     "sync_partial": 6 * 3600.0,
+    "sync_drift": 6 * 3600.0,
     "import_error": 3600.0,
 }
 

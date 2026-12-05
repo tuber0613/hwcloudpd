@@ -106,6 +106,7 @@ class AlbumInfo:
     is_virtual: bool = False
     is_recycle: bool = False
     is_shared: bool = False
+    stats_loaded: bool = False
 
 
 @dataclass
@@ -272,6 +273,16 @@ class SyncConfig:
         except (ZoneInfoNotFoundError, ValueError) as exc:
             errors.append(f"无效时区 '{self.timezone}': {exc}")
 
+        if (
+            self.cron
+            and self.cron.strip()
+            and self.watch_interval is not None
+            and self.watch_interval > 0
+        ):
+            errors.append(
+                "--cron (CRON_SCHEDULE) 与 --watch-with-interval (HWCLOUD_WATCH_INTERVAL) 不能同时使用，请二选一"
+            )
+
         if self.cron and self.cron.strip():
             try:
                 CronSchedule.parse(self.cron)
@@ -314,18 +325,47 @@ class SyncReport:
     cancelled: bool = False
     full_scan: bool = False
     duration_sec: float = 0.0
+    trigger: str = "oneshot"
+    cloud_total: int | None = None
+    local_covers: int | None = None
+    delta: int | None = None
+    cloud_latest_create_time_ms: int = 0
+    local_latest_create_time_ms: int = 0
+    stat_drift_albums: list[str] = field(default_factory=list)
+    relogin_count: int = 0
 
     def summary_text(self) -> str:
         """Render a concise single-line summary for logs and notifications."""
-        text = (
-            f"scanned={self.scanned}, downloaded={self.downloaded}, "
-            f"adopted={self.adopted}, changed={self.redownloaded_changed}, "
-            f"skipped_existing={self.skipped_existing}, skipped_filtered={self.skipped_filtered}, "
-            f"deferred_failed={self.deferred_failed}, "
-            f"deleted_local={self.deleted_local}, deleted_cloud={self.deleted_cloud}, "
-            f"cloud_missing={self.cloud_missing}, "
-            f"failed={self.failed}, duration={self.duration_sec:.2f}s"
-        )
+        parts = [
+            f"scanned={self.scanned}",
+            f"downloaded={self.downloaded}",
+            f"adopted={self.adopted}",
+            f"changed={self.redownloaded_changed}",
+            f"skipped_existing={self.skipped_existing}",
+            f"skipped_filtered={self.skipped_filtered}",
+            f"deferred_failed={self.deferred_failed}",
+            f"deleted_local={self.deleted_local}",
+            f"deleted_cloud={self.deleted_cloud}",
+            f"cloud_missing={self.cloud_missing}",
+            f"failed={self.failed}",
+            f"duration={self.duration_sec:.2f}s",
+        ]
+        if self.trigger:
+            parts.append(f"trigger={self.trigger}")
+        if self.cloud_total is not None:
+            parts.append(f"cloud_total={self.cloud_total}")
+        if self.local_covers is not None:
+            parts.append(f"local_covers={self.local_covers}")
+        if self.delta is not None:
+            parts.append(f"delta={self.delta}")
+        if self.cloud_latest_create_time_ms or self.local_latest_create_time_ms:
+            parts.append(f"cloud_latest_ms={self.cloud_latest_create_time_ms}")
+            parts.append(f"local_latest_ms={self.local_latest_create_time_ms}")
+        if self.stat_drift_albums:
+            parts.append(f"stat_drift_albums={','.join(self.stat_drift_albums)}")
+        if self.relogin_count > 0:
+            parts.append(f"relogin_count={self.relogin_count}")
+        text = ", ".join(parts)
         if self.cancelled:
             text += " (cancelled)"
         return text

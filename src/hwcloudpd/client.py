@@ -655,6 +655,9 @@ class HuaweiGalleryClient:
                 is_shared = shared or bool(
                     owner_str and self_user_id and owner_str != self_user_id
                 )
+                has_counts = any(
+                    entry.get(k) not in (None, "") for k in ("imgNum", "photoNum", "videoNum")
+                )
                 albums_by_id[aid] = AlbumInfo(
                     album_id=aid,
                     name=name,
@@ -666,6 +669,7 @@ class HuaweiGalleryClient:
                     is_virtual=aid in VIRTUAL_ALBUM_TYPE_MAP,
                     is_recycle=(aid == "default-album-3"),
                     is_shared=is_shared,
+                    stats_loaded=has_counts,
                 )
 
         # Extract from known keys as well as any list containing album objects.
@@ -726,6 +730,7 @@ class HuaweiGalleryClient:
                             is_virtual=existing.is_virtual,
                             is_recycle=existing.is_recycle,
                             is_shared=existing.is_shared,
+                            stats_loaded=True,
                         )
 
         return list(albums_by_id.values())
@@ -741,7 +746,15 @@ class HuaweiGalleryClient:
         page_size: int = 100,
         request_delay_ms: int = 0,
     ) -> Iterator[list[MediaStub]]:
-        """Yield pages of MediaStub items from POST /album/getSimpleFile."""
+        """Yield pages of MediaStub items from POST /album/getSimpleFile.
+
+        Known protocol limitation: Huawei's `/album/getSimpleFile` only supports offset-based
+        pagination (`currentNum`) with no stable cursor. If an item on an earlier page is deleted
+        in the cloud while later pages are still being fetched, the first item of the next page
+        shifts backward by one index and may be skipped for that single pass. Such transient gaps
+        are reconciled automatically on subsequent runs via cloud/local stat drift detection
+        (targeted album deep scan) and periodic full scans.
+        """
         resolved_type = query_type
         resolved_album_id = album_id
         if resolved_type is None and album_id in VIRTUAL_ALBUM_TYPE_MAP:

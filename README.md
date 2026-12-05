@@ -140,7 +140,9 @@ hwcloudpd -d ./photos --watch-with-interval 3600 --until-found 50
 
 ### 3. 增量同步会漏照片吗？
 
-增量模式（`--until-found`）按拍摄时间倒序扫描，连续遇到 N 张已备份的照片就提前结束。因此“拍摄时间很早、但最近才上传”的照片（例如换新手机后首次同步旧照片）可能要等到**每周一次的全量扫描**（`--full-scan-interval-hours`，默认 168 小时）才会被补齐；全量扫描同时会重新下载在手机上编辑过的照片，并标记云端已彻底消失的照片（本地副本保留，只记录日志）。
+增量模式（`--until-found`）会先调用云端统计接口（`galleryStatInfo` / `galleryAlbumStatInfo`）与本地封面数（自动扣除连拍非封面帧）对账：日常只扫描全局时间线首页、共享相册及计数增加或超出本地记录的相册；若某相册在常规早停后仍存在“云端计数 > 本地封面数”，会**仅对该单个相册临时关闭 `--until-found` 做定向全页深扫**，让拍摄时间较早的后补上传照片当轮即可补齐，而无需等待每周一次的全量扫描（`--full-scan-interval-hours`，默认 168 小时）。若连续多轮全库同步仍出现“云端总数 > 本地封面数且 0 下载”，会在 `health.json` 暴露 `cloud_local_delta` 并发送 `sync_drift` 告警。每周全量扫描继续负责重新下载在手机上编辑过的照片，并标记云端已彻底消失的照片（本地副本保留，只记录日志）。
+
+> 已知协议限制：华为云 `/album/getSimpleFile` 仅支持基于偏移量 `currentNum` 的分页（无游标）。若分页读取期间前序页面有照片被云端删除，后续页首项可能前移并在该单轮被跳过，但下一轮增量的统计对账/定向深扫及周期全量扫描会自动补齐。
 
 ### 4. 迁移、重装或丢了 `state.db` 怎么办？
 
@@ -207,15 +209,15 @@ hwcloudpd -d ./photos --watch-with-interval 3600 --until-found 50
 | `--only-print-filenames` | - | `false` | 只输出待下载文件路径 |
 | `--download-concurrency` | `HWCLOUD_DOWNLOAD_CONCURRENCY` | `2` | 并发下载线程数 |
 | `--page-size` / `--request-delay-ms` | `HWCLOUD_PAGE_SIZE` / `HWCLOUD_REQUEST_DELAY_MS` | `100` / `120` | 单页拉取条数与分页间隔（毫秒） |
-| `--cron` | `CRON_SCHEDULE` | 容器 `0 */2 * * *` | 5 字段 Cron 定时同步表达式 |
-| `--watch-with-interval` | `HWCLOUD_WATCH_INTERVAL` | - | 每隔固定秒数轮询同步一次 |
+| `--cron` | `CRON_SCHEDULE` | 容器 `0 */2 * * *` | 5 字段 Cron 定时同步表达式（与 `--watch-with-interval` 二选一） |
+| `--watch-with-interval` | `HWCLOUD_WATCH_INTERVAL` | - | 每隔固定秒数轮询同步一次（与 `--cron` 二选一） |
 | `--keepalive-interval` | `HWCLOUD_KEEPALIVE_INTERVAL` | `60` | 守护模式下登录态心跳保活间隔（秒） |
 | `--run-on-startup` / `--no-run-on-startup` | `HWCLOUD_RUN_ON_STARTUP` | `true` | 守护启动时是否立即同步一次 |
 | `--full-scan-interval-hours` | `HWCLOUD_FULL_SCAN_INTERVAL_HOURS` | `168` | 每隔 N 小时做一次全量校验扫描（补齐后补上传的老照片、重新下载已编辑的照片） |
 | `--max-sync-hours` | `HWCLOUD_MAX_SYNC_HOURS` | `24` | 单次同步超过该时长时健康检查报 `unhealthy` |
 | `--webhook-url` / `--telegram-chat-id` | `HWCLOUD_WEBHOOK_URL` / `HWCLOUD_TELEGRAM_CHAT_ID` | - | 企微 / 飞书 / 钉钉 / Bark / Telegram 告警地址（同类告警自动去重） |
 | `--webhook-type` | `HWCLOUD_WEBHOOK_TYPE` | `auto` | Webhook 消息格式，自建 Bark 或反代地址时可显式指定 |
-| `--notification-script` | `HWCLOUD_NOTIFICATION_SCRIPT` | - | 自定义通知脚本（传参：`event_type title message`；事件：`auth_expired` / `sync_error` / `sync_partial` / `import_error` / `first_sync_done`） |
+| `--notification-script` | `HWCLOUD_NOTIFICATION_SCRIPT` | - | 自定义通知脚本（传参：`event_type title message`；事件：`auth_expired` / `sync_error` / `sync_partial` / `sync_drift` / `import_error` / `first_sync_done`） |
 | `--log-level` | `HWCLOUD_LOG_LEVEL` | `INFO` | 日志级别：`DEBUG` / `INFO` / `WARNING` / `ERROR` |
 
 ---

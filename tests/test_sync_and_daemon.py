@@ -139,6 +139,29 @@ class FakeHuaweiCloudServer:
                 body=json.dumps({"code": 0, "ownAlbumList": self.albums}).encode("utf-8"),
             )
 
+        if url.endswith("/album/galleryStatInfo"):
+            non_recycle = [
+                it
+                for k, lst in self.items_by_album.items()
+                if k != "default-album-3"
+                for it in lst
+            ]
+            photo_num = sum(1 for i in non_recycle if i["fileType"] != "4")
+            video_num = sum(1 for i in non_recycle if i["fileType"] == "4")
+            return HttpResponse(
+                status=200,
+                headers={},
+                set_cookies=[],
+                body=json.dumps(
+                    {
+                        "code": 0,
+                        "photoNum": photo_num,
+                        "videoNum": video_num,
+                        "totalNum": photo_num + video_num,
+                    }
+                ).encode("utf-8"),
+            )
+
         if url.endswith("/album/galleryAlbumStatInfo"):
             stats = []
             for aid in payload.get("albumList") or []:
@@ -146,7 +169,7 @@ class FakeHuaweiCloudServer:
                 stats.append(
                     {
                         "albumId": aid,
-                        "imgNum": sum(1 for i in items if i["fileType"] in {"1", "5"}),
+                        "imgNum": sum(1 for i in items if i["fileType"] != "4"),
                         "videoNum": sum(1 for i in items if i["fileType"] == "4"),
                         "hide": 0,
                     }
